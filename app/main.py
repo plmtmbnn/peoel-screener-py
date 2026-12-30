@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 import tempfile
+import time
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
@@ -356,6 +357,7 @@ async def list_setups():
 
 
 IDX_STOCK_SUMMARY_URL = "https://www.idx.co.id/primary/TradingSummary/GetStockSummary"
+IDX_INDEX_SUMMARY_URL = "https://www.idx.co.id/primary/TradingSummary/GetIndexSummary"
 IDX_HEADERS = {
     "Referer": "https://www.idx.co.id/",
     "User-Agent": (
@@ -365,6 +367,90 @@ IDX_HEADERS = {
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9,id;q=0.8",
 }
+
+_IDX_CACHE: Dict[str, tuple[float, Dict[str, Any]]] = {}
+_IDX_CACHE_MAX_ENTRIES = 32
+
+
+def _to_float(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+        return num if num == num and abs(num) != float("inf") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _enrich_stock_summary_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    rows = payload.get("data")
+    if not isinstance(rows, list):
+        return payload
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        fb = _to_float(row.get("ForeignBuy")) or 0.0
+        fs = _to_float(row.get("ForeignSell")) or 0.0
+        vol = _to_float(row.get("Volume")) or 0.0
+        val = _to_float(row.get("Value")) or 0.0
+        low = _to_float(row.get("Low")) or 0.0
+        high = _to_float(row.get("High")) or 0.0
+        close = _to_float(row.get("Close")) or 0.0
+        non_reg_val = _to_float(row.get("NonRegularValue")) or 0.0
+
+        gross_foreign = abs(fb) + abs(fs)
+        net_raw = fb - fs
+        row["non_regular_ratio"] = round(max(0.0, non_reg_val / val), 4) if val > 0 else 0.0
+
+        if gross_foreign == 0.0:
+            row["foreign_unit"] = "zero"
+            row["foreign_net_idr"] = 0.0
+        elif vol > 0 and gross_foreign <= vol * 1.02:
+            vwap = val / vol if val > 0 else close
+            if low > 0 and high >= low:
+                vwap = max(low, min(high, vwap))
+            row["foreign_unit"] = "shares"
+            row["foreign_net_idr"] = round(net_raw * vwap, 2) if vwap > 0 else None
+        elif val > 0 and gross_foreign <= val * 1.05:
+            row["foreign_unit"] = "idr"
+            row["foreign_net_idr"] = round(net_raw, 2)
+        else:
+            row["foreign_unit"] = "ambiguous"
+            row["foreign_net_idr"] = None
+
+    return payload
+
+
+def _normalize_index_summary_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    rows = payload.get("data")
+    if not isinstance(rows, list):
+        return {**payload, "by_code": {}}
+
+    by_code: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get("IndexCode") or "").strip().upper()
+        if not code:
+            continue
+        normalized = {
+            **row,
+            "IndexCode": code,
+            "Previous": _to_float(row.get("Previous")),
+            "Highest": _to_float(row.get("Highest")),
+            "Lowest": _to_float(row.get("Lowest")),
+            "Close": _to_float(row.get("Close")),
+            "Change": _to_float(row.get("Change")),
+            "PerCent": _to_float(row.get("PerCent")),
+            "Volume": _to_float(row.get("Volume")),
+            "Value": _to_float(row.get("Value")),
+            "Frequency": _to_float(row.get("Frequency")),
+            "MarketCapital": _to_float(row.get("MarketCapital")),
+        }
+        by_code[code] = normalized
+
+    return {**payload, "data": list(by_code.values()), "by_code": by_code}
 
 
 def extract_scrape_do_token(raw_url: Optional[str]) -> Optional[str]:
@@ -384,29 +470,23 @@ def extract_scrape_do_token(raw_url: Optional[str]) -> Optional[str]:
     return None
 
 
-@app.get("/api/v1/stock-summary", tags=["IDX Data"])
-@app.get("/api/v1/idx/stock-summary", tags=["IDX Data"])
-async def get_idx_stock_summary(
-    length: int = Query(9999, ge=1, description="Jumlah data yang diambil"),
-    start: int = Query(0, ge=0, description="Offset data yang diambil"),
-    date: Optional[str] = Query(None, description="Tanggal ringkasan perdagangan (opsional, format YYYYMMDD atau YYYY-MM-DD)"),
-):
-    """
-    Mengambil data ringkasan perdagangan saham terkini langsung dari IDX primary API.
-    Mendukung Scrape.do (otomatis bypass Cloudflare) via SCRAPEDO_TOKEN atau IDX_PROXY_URL,
-    serta proxy standar via IDX_PROXY_URL / HTTPS_PROXY jika dihosting di datacenter/cloud.
-    Endpoint upstream: https://www.idx.co.id/primary/TradingSummary/GetStockSummary
-    """
-    params = {"length": length, "start": start}
-    if date:
-        params["date"] = date.replace("-", "")
+async def _fetch_idx_primary(
+    endpoint_url: str,
+    params: Dict[str, Any],
+    ttl_seconds: int = 120,
+) -> Dict[str, Any]:
+    cache_key = f"{endpoint_url}?{urllib.parse.urlencode(sorted(params.items()))}"
+    now = time.monotonic()
+    cached = _IDX_CACHE.get(cache_key)
+    if cached and now < cached[0]:
+        return cached[1]
 
     proxy_url = os.environ.get("IDX_PROXY_URL") or os.environ.get("IDX_PROXY") or os.environ.get("HTTPS_PROXY")
     scrape_token = os.environ.get("SCRAPEDO_TOKEN") or extract_scrape_do_token(proxy_url)
 
-    # Jalur Scrape.do: otomatis menyelesaikan Cloudflare Bot Challenge di level upstream
+    data: Dict[str, Any]
     if scrape_token:
-        target_with_params = f"{IDX_STOCK_SUMMARY_URL}?{urllib.parse.urlencode(params)}"
+        target_with_params = f"{endpoint_url}?{urllib.parse.urlencode(params)}"
         encoded_target = urllib.parse.quote(target_with_params, safe="")
         scrape_endpoint = f"https://api.scrape.do/?token={scrape_token}&url={encoded_target}"
         try:
@@ -418,7 +498,7 @@ async def get_idx_stock_summary(
                         status_code=502,
                         detail=f"Scrape.do mengembalikan status {resp.status_code}: {resp.text[:200]}",
                     )
-                return resp.json()
+                data = resp.json()
         except httpx.HTTPError as err:
             logger.exception(f"Gagal menghubungi Scrape.do API: {err}")
             raise HTTPException(status_code=502, detail=f"Gagal menghubungi Scrape.do API: {str(err)}")
@@ -427,52 +507,96 @@ async def get_idx_stock_summary(
         except Exception as err:
             logger.exception(f"Unexpected error via Scrape.do: {err}")
             raise HTTPException(status_code=500, detail=f"Terjadi kesalahan internal: {str(err)}")
+    else:
+        if proxy_url:
+            proxy_url = proxy_url.strip(" \t\r\n\"'")
 
-    if proxy_url:
-        proxy_url = proxy_url.strip(" \t\r\n\"'")
+        client_kwargs: Dict[str, Any] = {
+            "timeout": 20.0,
+            "follow_redirects": True,
+        }
+        if proxy_url:
+            client_kwargs["proxy"] = proxy_url
 
-    client_kwargs: Dict[str, Any] = {
-        "timeout": 20.0,
-        "follow_redirects": True,
-    }
-    if proxy_url:
-        client_kwargs["proxy"] = proxy_url
-
-    try:
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            resp = await client.get(IDX_STOCK_SUMMARY_URL, headers=IDX_HEADERS, params=params)
-            if resp.status_code == 403:
-                logger.error("IDX upstream memblokir request (Cloudflare Bot Challenge 403).")
-                raise HTTPException(
-                    status_code=502,
-                    detail=(
-                        "Server IDX memblokir request cloud datacenter (Cloudflare 403). "
-                        "Silakan set environment variable IDX_PROXY_URL di dashboard Vercel dengan residential proxy atau token Scrape.do."
-                    ),
+        try:
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                resp = await client.get(endpoint_url, headers=IDX_HEADERS, params=params)
+                if resp.status_code == 403:
+                    logger.error("IDX upstream memblokir request (Cloudflare Bot Challenge 403).")
+                    raise HTTPException(
+                        status_code=502,
+                        detail=(
+                            "Server IDX memblokir request cloud datacenter (Cloudflare 403). "
+                            "Silakan set environment variable IDX_PROXY_URL di dashboard Vercel dengan residential proxy atau token Scrape.do."
+                        ),
+                    )
+                if resp.status_code != 200:
+                    logger.error(f"IDX API error status={resp.status_code}: {resp.text[:200]}")
+                    raise HTTPException(
+                        status_code=resp.status_code if resp.status_code < 500 else 502,
+                        detail=f"Server IDX mengembalikan status {resp.status_code}",
+                    )
+                data = resp.json()
+        except httpx.ProxyError as err:
+            logger.exception(f"Koneksi/autentikasi proxy gagal: {err}")
+            detail_msg = f"Koneksi proxy gagal: {str(err)}"
+            if "407" in str(err):
+                detail_msg = (
+                    "Proxy mengembalikan 407 Proxy Authentication Required. "
+                    "Pastikan format IDX_PROXY_URL menggunakan Proxy Username & Password dari menu Proxy List/Settings di dashboard Webshare (bukan email/password login akun Webshare)."
                 )
-            if resp.status_code != 200:
-                logger.error(f"IDX API error status={resp.status_code}: {resp.text[:200]}")
-                raise HTTPException(
-                    status_code=resp.status_code if resp.status_code < 500 else 502,
-                    detail=f"Server IDX mengembalikan status {resp.status_code}",
-                )
-            return resp.json()
-    except httpx.ProxyError as err:
-        logger.exception(f"Koneksi/autentikasi proxy gagal: {err}")
-        detail_msg = f"Koneksi proxy gagal: {str(err)}"
-        if "407" in str(err):
-            detail_msg = (
-                "Proxy mengembalikan 407 Proxy Authentication Required. "
-                "Pastikan format IDX_PROXY_URL menggunakan Proxy Username & Password dari menu Proxy List/Settings di dashboard Webshare (bukan email/password login akun Webshare)."
-            )
-        raise HTTPException(status_code=502, detail=detail_msg)
-    except httpx.HTTPError as err:
-        logger.exception(f"Gagal menghubungi IDX API: {err}")
-        raise HTTPException(status_code=502, detail=f"Gagal menghubungi upstream IDX API: {str(err)}")
-    except HTTPException:
-        raise
-    except Exception as err:
-        logger.exception(f"Unexpected error saat fetching IDX stock summary: {err}")
-        raise HTTPException(status_code=500, detail=f"Terjadi kesalahan internal: {str(err)}")
+            raise HTTPException(status_code=502, detail=detail_msg)
+        except httpx.HTTPError as err:
+            logger.exception(f"Gagal menghubungi IDX API: {err}")
+            raise HTTPException(status_code=502, detail=f"Gagal menghubungi upstream IDX API: {str(err)}")
+        except HTTPException:
+            raise
+        except Exception as err:
+            logger.exception(f"Unexpected error saat fetching IDX upstream: {err}")
+            raise HTTPException(status_code=500, detail=f"Terjadi kesalahan internal: {str(err)}")
+
+    if ttl_seconds > 0 and isinstance(data, dict):
+        if len(_IDX_CACHE) >= _IDX_CACHE_MAX_ENTRIES:
+            oldest_key = min(_IDX_CACHE, key=lambda k: _IDX_CACHE[k][0])
+            _IDX_CACHE.pop(oldest_key, None)
+        _IDX_CACHE[cache_key] = (now + ttl_seconds, data)
+
+    return data
+
+
+@app.get("/api/v1/stock-summary", tags=["IDX Data"])
+@app.get("/api/v1/idx/stock-summary", tags=["IDX Data"])
+async def get_idx_stock_summary(
+    length: int = Query(9999, ge=1, description="Jumlah data yang diambil"),
+    start: int = Query(0, ge=0, description="Offset data yang diambil"),
+    date: Optional[str] = Query(None, description="Tanggal ringkasan perdagangan (opsional, format YYYYMMDD atau YYYY-MM-DD)"),
+):
+    """
+    Mengambil data ringkasan perdagangan saham terkini langsung dari IDX primary API
+    dengan normalisasi foreign_unit, foreign_net_idr, dan non_regular_ratio.
+    """
+    params: Dict[str, Any] = {"length": length, "start": start}
+    if date:
+        params["date"] = date.replace("-", "")
+    payload = await _fetch_idx_primary(IDX_STOCK_SUMMARY_URL, params, ttl_seconds=120)
+    return _enrich_stock_summary_payload(dict(payload))
+
+
+@app.get("/api/v1/index-summary", tags=["IDX Data"])
+@app.get("/api/v1/idx/index-summary", tags=["IDX Data"])
+async def get_idx_index_summary(
+    length: int = Query(200, ge=1, description="Jumlah indeks yang diambil"),
+    start: int = Query(0, ge=0, description="Offset data yang diambil"),
+    date: Optional[str] = Query(None, description="Tanggal ringkasan indeks (opsional, format YYYYMMDD atau YYYY-MM-DD)"),
+):
+    """
+    Mengambil ringkasan indeks resmi BEI (COMPOSITE, LQ45, IDX80, dan indeks sektoral)
+    beserta lookup by_code untuk verifikasi volume dan breadth.
+    """
+    params: Dict[str, Any] = {"length": length, "start": start}
+    if date:
+        params["date"] = date.replace("-", "")
+    payload = await _fetch_idx_primary(IDX_INDEX_SUMMARY_URL, params, ttl_seconds=300)
+    return _normalize_index_summary_payload(dict(payload))
 
 

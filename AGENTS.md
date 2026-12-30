@@ -37,9 +37,10 @@ All AI coding assistants (Antigravity, Claude Code, Cursor, Codex, Gemini) must 
    - Measured Move Swing Target Caps: TP1 capped at +25% and TP2 capped at +45% (or nearest overhead supply wall) to eliminate unrealistic post-crash target distortions and distorted risk/reward ratios.
    - Precision Microstructure Filters: Differentiates Active In-Range Institutional Accumulators from Trapped Legacy Positions (>25% underwater), flags Paint-the-Tape Bull Traps, identifies Passive Iceberg Absorption, and detects Circular Wash Rotation.
 5. **Upstream Live IDX Data & Cloudflare Proxy Routing**:
-   - `GET /api/v1/stock-summary` (alias `GET /api/v1/idx/stock-summary`) queries `https://www.idx.co.id/primary/TradingSummary/GetStockSummary`.
-   - Cloudflare on `idx.co.id` challenges cloud datacenter IP ranges (AWS Lambda, Vercel) with 403 Forbidden. Outbound requests must support residential proxy routing via `IDX_PROXY_URL` (or `HTTPS_PROXY` / `IDX_PROXY`) with `httpx[socks]` for both HTTP and SOCKS5.
-   - If blocked by Cloudflare (403), return an actionable 502 Bad Gateway response directing operators to configure `IDX_PROXY_URL`.
+   - `_fetch_idx_primary` in `app/main.py` centralizes outbound requests to `idx.co.id` with a bounded 32-entry `time.monotonic()` TTL cache, Scrape.do routing (`SCRAPEDO_TOKEN` or `extract_scrape_do_token`), and residential proxy routing (`IDX_PROXY_URL`, `IDX_PROXY`, or `HTTPS_PROXY`).
+   - `GET /api/v1/stock-summary` (alias `GET /api/v1/idx/stock-summary`) queries `GetStockSummary` (120s cache) and appends `foreign_unit` (`shares`, `idr`, `zero`, `ambiguous`), `foreign_net_idr` (using VWAP clamped to `[Low, High]`), and `non_regular_ratio` to each row while keeping all original BEI fields intact.
+   - `GET /api/v1/index-summary` (alias `GET /api/v1/idx/index-summary`) queries `GetIndexSummary` (300s cache), coerces numeric OHLCV, change, value, frequency, and market-cap fields, and returns a top-level `by_code` lookup map (`COMPOSITE`, `LQ45`, `IDX80`, and sector indices).
+   - If Cloudflare returns 403, the API responds with 502 Bad Gateway telling the operator to configure `IDX_PROXY_URL` or `SCRAPEDO_TOKEN`.
 6. **Trap Detection & Batch Pairing Resilience**:
    - Morning ORB Bull Trap (`orb_bull_trap`): Flag false breakouts where early buying pierces ORB High then collapses below ORB Low.
    - Broken Bid Wall Tracking (`broken_walls`): Quantify breached passive bid walls to detect forced liquidations.
@@ -58,7 +59,7 @@ All AI coding assistants (Antigravity, Claude Code, Cursor, Codex, Gemini) must 
 10. **Mandatory Test Verification**:
    - Always run and verify all tests before completing any task:
      ```powershell
-     .\.venv\Scripts\pytest tests/test_swing_screener.py -v -p no:cacheprovider
+     .\.venv\Scripts\pytest tests/test_swing_screener.py tests/test_idx_endpoints.py -v -p no:cacheprovider
      ```
 
 <!-- antislop:start -->
